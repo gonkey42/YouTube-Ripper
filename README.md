@@ -111,12 +111,29 @@ Choose captions when speed matters most. Choose Transcribe locally when you want
 uv run python -m unittest discover -q
 ```
 
-Startup and the web page check ffmpeg and Node.js and show actionable setup errors. Captions-only requests can work without ffmpeg; fallback to media download checks it before proceeding. The lockfile includes yt-dlp 2026.12.12 and MLX Whisper 0.4.3. YouTube changes often break older yt-dlp releases, so update it first when downloads start failing:
+Startup and the web page check ffmpeg and Node.js and show actionable setup errors. Captions-only requests can work without ffmpeg; fallback to media download checks it before proceeding. The lockfile includes yt-dlp 2026.12.12 and MLX Whisper 0.4.3.
+
+## Keeping yt-dlp current
+
+YouTube changes often break older yt-dlp releases. LocalAI keeps yt-dlp current on Hal's Mac. It runs the updater, tests the app, and goes back if the test fails. Do not add another scheduled update here.
 
 ```bash
-uv lock --upgrade-package yt-dlp
-uv sync --locked
+./update_ytdlp.sh          # move to the newest stable release
+./update_ytdlp.sh --want 2026.12.12   # install exactly this version
+./update_ytdlp.sh --back   # return to the previous set, and skip this one
+./update_ytdlp.sh --force  # install a version that --back skipped
 ```
+
+The updater installs yt-dlp, its JavaScript solver, the bot-check plugin and the generator built for that plugin into a new folder in `~/Library/Application Support/youtube-ripper/ytdlp/`. Set `YOUTUBE_RIPPER_YTDLP_DIR` to use another place. It runs the unit tests, makes a token and looks up one real video before it selects the set. When no job is running, the app exits and launchd starts it again with that set. This needs `start.sh`. An app started by hand must be restarted by hand. `uv.lock` does not change. If the set is missing or does not import, the app uses the versions in `uv.lock`.
+
+Each run prints one JSON line. Exit code 0 means done, 10 means there was nothing to do, and 1 means it failed and nothing changed.
+
+| Address | Answer |
+|---------|--------|
+| `GET /status` | Versions in use, whether they come from an updated set or `uv.lock`, `restart_needed`, `job_running` and `started_at` |
+| `GET /selftest` | `ok` is true if one real YouTube lookup worked, without downloading. If not, `reason` is `bot_check`, `no_network` or `failed`. Only `failed` suggests a broken yt-dlp. It asks YouTube at most once every 10 minutes and repeats the last answer in between |
+
+`job_running` stays true while work continues after a browser tab closes, and while a file is downloading.
 
 ## Notes
 
@@ -129,9 +146,9 @@ uv sync --locked
 
 YouTube sometimes answers "Sign in to confirm you're not a bot" for every video on a connection. It can clear by itself within minutes. The app needs no browser, cookies or Google account. When it meets the check it retries at once with a PO token, then again after 30, 90 and 180 seconds, and shows this in the progress messages.
 
-`./setup_pot_provider.sh` builds the PO token generator, [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider), in `pot-provider/`, which git ignores. It needs git and Node.js. Without it the app still retries, but without a token. Its project says a token does not guarantee passing the check. Keep the version in the script and in `pyproject.toml` the same.
+`./setup_pot_provider.sh` builds the PO token generator, [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider), in `pot-provider/`, which git ignores. It needs git and Node.js. Without it the app still retries, but without a token. Its project says a token does not guarantee passing the check. The script builds the version that fits the installed plugin. It stops if the GitHub code is not the commit PyPI recorded for that release.
 
-If the check never clears, update yt-dlp first. The last resort is signing in. Use a spare Google account, because yt-dlp warns that YouTube can ban accounts used this way. Sign in with Firefox, then add `export YOUTUBE_RIPPER_COOKIES_FROM_BROWSER=firefox` to `start.sh` and restart the app. `YOUTUBE_RIPPER_COOKIES` takes a Netscape-format cookies file instead.
+If the check never clears, run `./update_ytdlp.sh` first. The last resort is signing in. Use a spare Google account, because yt-dlp warns that YouTube can ban accounts used this way. Sign in with Firefox, then add `export YOUTUBE_RIPPER_COOKIES_FROM_BROWSER=firefox` to `start.sh` and restart the app. `YOUTUBE_RIPPER_COOKIES` takes a Netscape-format cookies file instead.
 
 ## Configuration
 

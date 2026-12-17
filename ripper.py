@@ -3,6 +3,7 @@
 import os
 import queue
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -10,13 +11,16 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+import ytdlp_sets  # Must come before yt_dlp. It picks the version.
 import yt_dlp
+from yt_dlp.networking.exceptions import TransportError
 from yt_dlp.utils import DownloadError
 
 from captions import BotCheckError, fetch_captions
 from diagnostics import dependency_issues
 from media_types import Transcript, TranscriptionOptions
 import highlights
+import jobs
 import transcription
 
 DEFAULT_OUTPUT_DIR = Path(__file__).parent / "output"
@@ -33,8 +37,11 @@ def _configured_output_dir() -> Path:
 OUTPUT_DIR = _configured_output_dir()
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-# Built by setup_pot_provider.sh. Downloads still work without it.
-POT_PROVIDER_HOME = Path(__file__).parent / "pot-provider" / "server"
+# Downloads still work if this has not been built.
+POT_PROVIDER_HOME = ytdlp_sets.ACTIVE.generator / "server"
+
+# The first YouTube video. Public, 19 seconds long and unlikely to go away.
+CHECK_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 
 # YouTube's bot check often clears within minutes. Retry at once with a PO
 # token, then after each of these waits, in seconds.
@@ -197,6 +204,68 @@ def _run_ytdlp(base_opts: dict, action, progress_queue=None):
         f"{sum(BOT_CHECK_WAITS) // 60} minutes did not clear it. Try again later. "
         "If it keeps happening, see \"YouTube bot checks\" in the README."
     ) from error
+
+
+def _is_offline(exc: Exception) -> bool:
+    """True when the request never got an answer, so YouTube and yt-dlp are not to blame."""
+    seen = []
+    while exc is not None and exc not in seen:
+        if isinstance(exc, TransportError):
+            return True
+        seen.append(exc)
+        inner = (getattr(exc, "exc_info", None) or (None, None))[1]
+        exc = inner or getattr(exc, "cause", None) or exc.__cause__ or exc.__context__
+    try:
+        socket.create_connection(("www.youtube.com", 443), timeout=10).close()
+    except OSError:
+        return True
+    return False
+
+
+class _WarningLog:
+    """yt-dlp logger that keeps the first line of each warning."""
+
+    def __init__(self):
+        self.warnings = []
+
+    def debug(self, message):
+        pass
+
+    error = debug
+
+    def warning(self, message):
+        self.warnings.append(message.splitlines()[0][:300])
+
+
+def check_lookup() -> dict:
+    """Read one public video's details without downloading it or waiting out a block.
+
+    When "ok" is false, "reason" is bot_check, no_network or failed. Only failed
+    suggests that yt-dlp itself is at fault.
+    """
+    result = {"ok": False, "reason": None, "detail": None, "used_token": False, "warnings": []}
+    for use_pot in (False, True):
+        log = _WarningLog()
+        opts = _yt_dlp_opts(
+            {"quiet": True, "skip_download": True, "logger": log}, use_cookies=not use_pot, use_pot=use_pot,
+        )
+        result.update(used_token=use_pot, warnings=log.warnings)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(CHECK_URL, download=False)
+        except Exception as exc:
+            blocked = _is_bot_check(exc)
+            reason = "bot_check" if blocked else "no_network" if _is_offline(exc) else "failed"
+            result.update(reason=reason, detail=str(exc)[:500])
+            if blocked:
+                continue
+            return result
+        if any(f.get("url") and f.get("acodec") not in (None, "none") for f in info.get("formats") or []):
+            result.update(ok=True, reason=None, detail=info.get("title"))
+        else:
+            result.update(reason="failed", detail="YouTube returned no audio formats.")
+        return result
+    return result
 
 
 def _media_info(metadata: dict) -> MediaInfo:
@@ -377,12 +446,13 @@ def _run_with_keepalive(action, status: str, error_prefix: str):
     done = threading.Event()
 
     def run():
-        try:
-            result["value"] = action()
-        except Exception as exc:
-            result["error"] = str(exc)
-        finally:
-            done.set()
+        with jobs.running():
+            try:
+                result["value"] = action()
+            except Exception as exc:
+                result["error"] = str(exc)
+            finally:
+                done.set()
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
@@ -471,7 +541,11 @@ def _run_download_with_progress(download, media_kind: str):
         finally:
             prog_queue.put(None)
 
-    thread = threading.Thread(target=run_download, daemon=True)
+    def counted_download():
+        with jobs.running():
+            run_download()
+
+    thread = threading.Thread(target=counted_download, daemon=True)
     thread.start()
     last_percent = -2
     last_phase = None
