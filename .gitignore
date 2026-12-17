@@ -1,4 +1,6 @@
 output/
+pot-provider/
+pot-provider.new/
 docs/
 __pycache__/
 *.py[oc]

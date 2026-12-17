@@ -5,15 +5,18 @@ import queue
 import re
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import yt_dlp
 from yt_dlp.utils import DownloadError
 
-from captions import fetch_captions
+from captions import BotCheckError, fetch_captions
 from diagnostics import dependency_issues
 from media_types import Transcript, TranscriptionOptions
+import highlights
 import transcription
 
 DEFAULT_OUTPUT_DIR = Path(__file__).parent / "output"
@@ -30,13 +33,22 @@ def _configured_output_dir() -> Path:
 OUTPUT_DIR = _configured_output_dir()
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-DEFAULT_COOKIES_FROM_BROWSER = "chrome:Profile 1"
+# Built by setup_pot_provider.sh. Downloads still work without it.
+POT_PROVIDER_HOME = Path(__file__).parent / "pot-provider" / "server"
+
+# YouTube's bot check often clears within minutes. Retry at once with a PO
+# token, then after each of these waits, in seconds.
+BOT_CHECK_WAITS = (0, 30, 90, 180)
 
 
 @dataclass(frozen=True)
 class MediaInfo:
     title: str
     video_id: str
+    channel: str | None = None
+    published: str | None = None
+    duration: str | None = None
+    live_status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -104,12 +116,21 @@ def _parse_cookies_from_browser(value: str) -> tuple[str, str | None, str | None
     return (browser, profile, None, None)
 
 
-def _yt_dlp_opts(extra_opts: dict | None = None, *, use_cookies: bool = True) -> dict:
-    """Build common yt-dlp options, including YouTube auth cookies."""
+def _yt_dlp_opts(
+    extra_opts: dict | None = None, *, use_cookies: bool = True, use_pot: bool = False,
+) -> dict:
+    """Build common yt-dlp options. Cookies are used only when configured."""
     opts = dict(extra_opts or {})
     node_config = {"path": str(HOMEBREW_NODE_PATH)} if os.access(HOMEBREW_NODE_PATH, os.X_OK) else {}
     opts.setdefault("js_runtimes", {"node": node_config})
     opts.setdefault("remote_components", ["ejs:github"])
+
+    if use_pot and (POT_PROVIDER_HOME / "build" / "generate_once.js").is_file():
+        opts["extractor_args"] = {
+            **opts.get("extractor_args", {}),
+            "youtube": {"fetch_pot": ["always"]},
+            "youtubepot-bgutilscript": {"server_home": [str(POT_PROVIDER_HOME)]},
+        }
 
     if not use_cookies:
         return opts
@@ -125,7 +146,7 @@ def _yt_dlp_opts(extra_opts: dict | None = None, *, use_cookies: bool = True) ->
     cookies_from_browser = (
         os.environ.get("YOUTUBE_RIPPER_COOKIES_FROM_BROWSER")
         or os.environ.get("YT_DLP_COOKIES_FROM_BROWSER")
-        or DEFAULT_COOKIES_FROM_BROWSER
+        or ""
     )
     parsed = _parse_cookies_from_browser(cookies_from_browser)
     if parsed:
@@ -138,31 +159,72 @@ def _has_cookie_options(opts: dict) -> bool:
     return "cookiefile" in opts or "cookiesfrombrowser" in opts
 
 
-def _run_ytdlp_with_cookie_fallback(base_opts: dict, action):
-    opts = _yt_dlp_opts(base_opts)
+def _is_bot_check(exc: Exception) -> bool:
+    # YouTube's wording uses a curly apostrophe, so match the text after it.
+    return "not a bot" in str(exc)
+
+
+def _run_ytdlp(base_opts: dict, action, progress_queue=None):
+    """Run yt-dlp, dropping bad cookies and waiting out YouTube's bot check."""
+    def attempt(**settings):
+        with yt_dlp.YoutubeDL(_yt_dlp_opts(base_opts, **settings)) as ydl:
+            return action(ydl)
+
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            return action(ydl)
-    except DownloadError:
-        if not _has_cookie_options(opts):
-            raise
-        retry_opts = _yt_dlp_opts(base_opts, use_cookies=False)
-        with yt_dlp.YoutubeDL(retry_opts) as ydl:
-            return action(ydl)
+        return attempt()
+    except DownloadError as exc:
+        error = exc
+    if _has_cookie_options(_yt_dlp_opts(base_opts)):
+        try:
+            return attempt(use_cookies=False)
+        except DownloadError as exc:
+            error = exc
+
+    for wait in BOT_CHECK_WAITS:
+        if not _is_bot_check(error):
+            raise error
+        if progress_queue is not None:
+            progress_queue.put({"status": "blocked", "wait": wait})
+        time.sleep(wait)
+        try:
+            return attempt(use_cookies=False, use_pot=True)
+        except DownloadError as exc:
+            error = exc
+    if not _is_bot_check(error):
+        raise error
+    raise BotCheckError(
+        "YouTube is blocking this connection with its bot check, and retrying for "
+        f"{sum(BOT_CHECK_WAITS) // 60} minutes did not clear it. Try again later. "
+        "If it keeps happening, see \"YouTube bot checks\" in the README."
+    ) from error
 
 
-def _fetch_media_info(url: str) -> MediaInfo:
+def _media_info(metadata: dict) -> MediaInfo:
+    """Keep the parts of yt-dlp's metadata that filenames and reports use."""
+    try:
+        published = datetime.strptime(metadata.get("upload_date") or "", "%Y%m%d").strftime("%B %-d, %Y")
+    except ValueError:
+        published = None
+    return MediaInfo(
+        title=metadata.get("title", "Untitled"),
+        video_id=metadata.get("id", "unknown"),
+        channel=metadata.get("channel") or metadata.get("uploader"),
+        published=published,
+        duration=_format_eta(metadata["duration"]) if metadata.get("duration") else None,
+        live_status=metadata.get("live_status"),
+    )
+
+
+def _fetch_media_info(url: str, progress_queue=None) -> MediaInfo:
     """Fetch title and id without downloading media."""
     base_opts = {"quiet": True, "no_warnings": True, "skip_download": True}
-    info = _run_ytdlp_with_cookie_fallback(
+    info = _run_ytdlp(
         base_opts,
         lambda ydl: ydl.extract_info(url, download=False),
+        progress_queue,
     )
 
-    return MediaInfo(
-        title=info.get("title", "Untitled"),
-        video_id=info.get("id", "unknown"),
-    )
+    return _media_info(info)
 
 
 def _validate_downloaded_path(path: Path) -> Path:
@@ -212,13 +274,13 @@ def _download_media(url: str, info: MediaInfo, dl_opts: dict, progress_queue=Non
     opts = dict(dl_opts, progress_hooks=[progress_hook], postprocessor_hooks=[postprocessor_hook])
 
     def download(ydl):
-        # A cookie-free retry must not inherit an earlier attempt's completed path.
+        # A retry must not inherit an earlier attempt's completed path.
         final_paths.clear()
         if progress_queue is not None:
             progress_queue.put({"status": "starting"})
         return ydl.extract_info(url, download=True)
 
-    result = _run_ytdlp_with_cookie_fallback(opts, download)
+    result = _run_ytdlp(opts, download, progress_queue)
     reported_paths = []
     if isinstance(result, dict):
         reported_paths = [
@@ -243,7 +305,7 @@ def download_video(
     progress_queue: queue.Queue | None = None,
 ) -> DownloadedMedia:
     """Download video, preferring MP4 and preserving the actual final extension."""
-    info = _fetch_media_info(url)
+    info = _fetch_media_info(url, progress_queue)
     dl_opts = {
         "format": QUALITY_FORMATS.get(quality, QUALITY_FORMATS["1080p"]),
         "merge_output_format": "mp4",
@@ -296,7 +358,7 @@ def extract_audio_from_video(video_path: Path) -> Path:
 
 def download_audio(url: str, progress_queue: queue.Queue | None = None) -> DownloadedMedia:
     """Download audio as M4A and verify the path reported after conversion."""
-    info = _fetch_media_info(url)
+    info = _fetch_media_info(url, progress_queue)
     dl_opts = {
         "format": "bestaudio[ext=m4a]/bestaudio",
         "outtmpl": str(OUTPUT_DIR / f"{_output_stem(info)}.%(ext)s"),
@@ -347,10 +409,8 @@ def _write_transcript(transcript: Transcript, info: MediaInfo, url: str, options
     )
 
 
-def _transcribe_to_text_file(
-    audio_path: Path, info: MediaInfo, url: str, options: TranscriptionOptions | None = None,
-):
-    options = options or TranscriptionOptions()
+def _transcribe_media(audio_path: Path, options: TranscriptionOptions):
+    """Transcribe locally, yielding progress and then the transcript."""
     try:
         backend = transcription.resolve_backend()
     except Exception as exc:
@@ -370,6 +430,21 @@ def _transcribe_to_text_file(
         yield ("error", "Transcription produced no result.")
         return
     yield ("status", f"Transcript source: {transcript.source}. Language: {transcript.language or 'unknown'}.")
+    yield ("_done", transcript)
+
+
+def _transcribe_to_text_file(
+    audio_path: Path, info: MediaInfo, url: str, options: TranscriptionOptions | None = None,
+):
+    options = options or TranscriptionOptions()
+    transcript = None
+    for msg_type, msg_data in _transcribe_media(audio_path, options):
+        if msg_type == "_done":
+            transcript = msg_data
+        else:
+            yield (msg_type, msg_data)
+    if transcript is None:
+        return
     yield ("status", "Generating transcript files...")
     try:
         files = _write_transcript(transcript, info, url, options)
@@ -414,6 +489,10 @@ def _run_download_with_progress(download, media_kind: str):
             last_percent = -2
             last_phase = None
             idle_message = f"Still downloading {media_kind}..."
+        elif status == "blocked":
+            idle_message = "Still waiting out YouTube's bot check..."
+            when = f"in {update['wait']} seconds" if update["wait"] else "now"
+            yield ("status", f"YouTube asked for a bot check. Retrying {when}...")
         elif status == "downloading":
             percent = update["percent"]
             phase = update.get("phase")
@@ -468,29 +547,146 @@ def _run_audio_download_with_progress(url: str):
     )
 
 
+def _find_captions(url: str, options: TranscriptionOptions):
+    """Look up captions, yielding progress and then (metadata, transcript) or None.
+
+    An error means YouTube is blocking us, so a media download would fail too.
+    """
+    yield ("status", "Checking YouTube captions...")
+    for msg_type, msg_data in _run_with_keepalive(
+        lambda: fetch_captions(url, options.language, _run_ytdlp),
+        "Still checking YouTube captions...", "Caption lookup failed",
+    ):
+        yield (msg_type, msg_data)
+
+
+def _write_highlights(transcript: Transcript, info: MediaInfo):
+    """Have Claude summarize the transcript, then save the HTML report."""
+    lines = highlights.transcript_lines(transcript)
+    if not lines:
+        yield ("error", "No speech was found in this video, so there is nothing to summarize.")
+        return
+    parts = highlights.split_parts(lines)
+
+    def run(action, status):
+        yield ("status", f"{status}...")
+        yield from _run_with_keepalive(action, f"Still {status[0].lower()}{status[1:]}...", "Highlights failed")
+
+    source = parts[0]
+    if len(parts) > 1:
+        notes = []
+        for number, part in enumerate(parts, 1):
+            for msg_type, msg_data in run(
+                lambda: highlights.take_notes(part, info.title),
+                f"Reading transcript part {number} of {len(parts)}",
+            ):
+                if msg_type == "_done":
+                    notes.append(msg_data)
+                else:
+                    yield (msg_type, msg_data)
+                    if msg_type == "error":
+                        return
+        source = "\n\n".join(notes)
+
+    def save():
+        report = highlights.write_report(source, info.title, from_notes=len(parts) > 1)
+        path = OUTPUT_DIR / f"{_output_stem(info)}.html"
+        path.write_text(highlights.render(report, lines, info, transcript), encoding="utf-8")
+        return path.name
+
+    for msg_type, msg_data in run(save, "Writing highlights with Claude"):
+        if msg_type == "_done":
+            yield ("status", "Done! Your highlights are ready.")
+            yield ("result", {"html": msg_data})
+        else:
+            yield (msg_type, msg_data)
+
+
+def _process_highlights(url: str, options: TranscriptionOptions):
+    """Get a transcript from captions or local speech recognition, then summarize it."""
+    found = None
+    if options.prefer_captions:
+        for msg_type, msg_data in _find_captions(url, options):
+            if msg_type == "_done":
+                found = msg_data
+            else:
+                yield (msg_type, msg_data)
+                if msg_type == "error":
+                    return
+    if found:
+        info, transcript = _media_info(found[0]), found[1]
+        yield ("status", f"Transcript source: {transcript.source}. Language: {transcript.language or 'unknown'}.")
+    else:
+        issues = dependency_issues()
+        if issues:
+            yield ("error", "\n".join(issues))
+            return
+        yield ("status", "Transcribing locally. Fetching video info...")
+        info = transcript = None
+        for msg_type, msg_data in _run_with_keepalive(
+            lambda: _fetch_media_info(url), "Still fetching video info...", "Video lookup failed",
+        ):
+            if msg_type == "_done":
+                info = msg_data
+            else:
+                yield (msg_type, msg_data)
+                if msg_type == "error":
+                    return
+    if info.live_status in ("is_live", "is_upcoming", "post_live"):
+        yield ("error", "This video is live, upcoming, or still being processed by YouTube. Try again once the recording is up.")
+        return
+
+    if transcript is None:
+        # An earlier Audio run may have saved this same file. Only remove audio
+        # that this run downloaded.
+        already_saved = (OUTPUT_DIR / f"{_output_stem(info)}.m4a").exists()
+        media = None
+        try:
+            for msg_type, msg_data in _run_audio_download_with_progress(url):
+                if msg_type == "_done":
+                    media = msg_data
+                else:
+                    yield (msg_type, msg_data)
+            if media is None:
+                return
+            for msg_type, msg_data in _transcribe_media(media.path, options):
+                if msg_type == "_done":
+                    transcript = msg_data
+                else:
+                    yield (msg_type, msg_data)
+        finally:
+            if media is not None and not already_saved:
+                media.path.unlink(missing_ok=True)
+        if transcript is None:
+            return
+
+    yield from _write_highlights(transcript, info)
+
+
 def process(
     url: str, mode: str, quality: str = "1080p", options: TranscriptionOptions | None = None,
 ):
     """Download requested media and produce transcripts within this request."""
     options = options or TranscriptionOptions()
+    if mode == "highlights":
+        yield from _process_highlights(url, options)
+        return
     needs_text = mode in ("text", "both", "video_text")
     is_video = mode in ("video", "video_text")
     captions = None
     result = {}
 
     if needs_text and options.prefer_captions:
-        yield ("status", "Checking YouTube captions...")
-        for msg_type, msg_data in _run_with_keepalive(
-            lambda: fetch_captions(url, options.language, _run_ytdlp_with_cookie_fallback),
-            "Still checking YouTube captions...", "Caption lookup failed",
-        ):
+        for msg_type, msg_data in _find_captions(url, options):
             if msg_type == "_done":
                 captions = msg_data
-            elif msg_type == "status":
+            else:
                 yield (msg_type, msg_data)
+                if msg_type == "error":
+                    return
         if captions:
             metadata, transcript = captions
-            info = MediaInfo(title=metadata.get("title", "Untitled"), video_id=metadata.get("id", "unknown"))
+            info = _media_info(metadata)
             yield ("status", f"Transcript source: {transcript.source}. Language: {transcript.language or 'unknown'}.")
             try:
                 result.update(_write_transcript(transcript, info, url, options))

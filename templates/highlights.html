@@ -1,0 +1,71 @@
+{% macro point_list(points) %}
+<ul>
+{% for point in points %}
+<li>{% if point.label %}<strong>{{ point.label }}.</strong> {% endif %}{{ point.text }}{% if point.links %} <span class="times">{% for link in point.links %}<a href="{{ link.url }}">{{ link.label }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}</li>
+{% endfor %}
+</ul>
+{% endmacro %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ info.title }}: highlights</title>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--text:#1b1b1f;--muted:#5b5b63;--link:#0b57d0;--card:#f3f5f9;--line:#d8dae0}
+@media (prefers-color-scheme:dark){:root{--bg:#16161a;--text:#e8e8ea;--muted:#a5a5ad;--link:#8ab4f8;--card:#212127;--line:#3a3a42}}
+body{font:17px/1.6 system-ui,sans-serif;max-width:46rem;margin:0 auto;padding:1.5rem 1rem 4rem;background:var(--bg);color:var(--text);overflow-wrap:break-word}
+h1{line-height:1.25;margin-bottom:.4rem}
+h2{margin-top:2.2rem;border-bottom:1px solid var(--line);padding-bottom:.2rem}
+li{margin:.45rem 0}
+a{color:var(--link)}
+.meta,.times{color:var(--muted)}
+.times{font-size:.85em;font-variant-numeric:tabular-nums}
+.box{border-left:4px solid var(--link);background:var(--card);padding:.2rem 1rem}
+nav ul{padding-left:1.2rem;columns:16rem}
+nav li{margin:.2rem 0}
+</style>
+</head>
+<body>
+<main>
+<h1>{{ info.title }}</h1>
+<p class="meta">{% if info.channel %}{{ info.channel }} · {% endif %}{% if info.published %}Published {{ info.published }} · {% endif %}{% if info.duration %}{{ info.duration }} · {% endif %}<a href="{{ video_url }}">Original video</a></p>
+<p>{{ overview }}</p>
+
+<h2 id="summary">Summary</h2>
+<div class="box">
+{{ point_list(summary) }}
+</div>
+
+<nav aria-label="Sections">
+<ul>
+{% for section in sections %}
+<li><a href="#section-{{ loop.index }}">{{ section.heading }}</a></li>
+{% endfor %}
+{% if takeaways %}
+<li><a href="#takeaways">Practical takeaways</a></li>
+{% endif %}
+<li><a href="#limits">Limitations</a></li>
+</ul>
+</nav>
+
+{% for section in sections %}
+<h2 id="section-{{ loop.index }}">{{ section.heading }}</h2>
+{{ point_list(section.points) }}
+{% endfor %}
+
+{% if takeaways %}
+<h2 id="takeaways">Practical takeaways</h2>
+{{ point_list(takeaways) }}
+{% endif %}
+
+<h2 id="limits">Limitations</h2>
+<ul>
+{% for limitation in limitations %}
+<li>{{ limitation }}</li>
+{% endfor %}
+<li>Written by AI from the transcript ({{ transcript_source }}), which runs to {{ covered }}. Nothing on screen was seen, and no claim was checked against other sources.</li>
+</ul>
+</main>
+</body>
+</html>

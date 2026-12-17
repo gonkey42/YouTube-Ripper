@@ -21,7 +21,7 @@ class DownloadValidationTests(unittest.TestCase):
         self.addCleanup(self.info_patch.stop)
 
     def run_download(self, function, result, hook_updates=()):
-        def execute(opts, action):
+        def execute(opts, action, progress_queue=None):
             class FakeYoutubeDL:
                 def extract_info(self, url, download):
                     self.assert_download = download
@@ -30,7 +30,7 @@ class DownloadValidationTests(unittest.TestCase):
                             hook(update)
                     return result
             return action(FakeYoutubeDL())
-        with patch.object(ripper, "_run_ytdlp_with_cookie_fallback", side_effect=execute):
+        with patch.object(ripper, "_run_ytdlp", side_effect=execute):
             return function("https://youtu.be/abc123")
 
     def test_missing_output_fails_in_both_downloaders(self):

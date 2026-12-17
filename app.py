@@ -10,6 +10,7 @@ from flask import Flask, Response, abort, render_template, request, send_from_di
 
 from diagnostics import dependency_issues
 from media_types import TranscriptionOptions
+import highlights
 import ripper
 
 app = Flask(__name__)
@@ -65,7 +66,7 @@ def restrict_clients():
 
 @app.route("/")
 def index():
-    return render_template("index.html", dependency_issues=dependency_issues())
+    return render_template("index.html", dependency_issues=dependency_issues() + highlights.setup_issues())
 
 
 @app.route("/files/<path:filename>")
@@ -77,7 +78,10 @@ def files(filename):
     if not file_path.is_file():
         abort(404)
 
-    return send_from_directory(ripper.OUTPUT_DIR, filename, as_attachment=True)
+    # Highlights reports open in the browser. Everything else downloads.
+    return send_from_directory(
+        ripper.OUTPUT_DIR, filename, as_attachment=file_path.suffix != ".html"
+    )
 
 
 @app.route("/rip", methods=["POST"])
@@ -98,7 +102,7 @@ def rip():
     if not YT_PATTERN.match(url):
         return Response("Invalid YouTube URL", status=400)
 
-    if mode not in ("audio", "text", "both", "video", "video_text"):
+    if mode not in ("audio", "text", "both", "video", "video_text", "highlights"):
         return Response("Invalid mode", status=400)
 
     quality = data.get("quality", "1080p")
@@ -122,7 +126,9 @@ def rip():
         prefer_captions=source == "captions",
         subtitle_formats=tuple(dict.fromkeys(formats)),
     )
-    issues = dependency_issues(require_ffmpeg=not (mode == "text" and options.prefer_captions))
+    issues = dependency_issues(require_ffmpeg=not (mode in ("text", "highlights") and options.prefer_captions))
+    if mode == "highlights":
+        issues = issues + highlights.setup_issues()
     if issues:
         return Response("\n".join(issues), status=503, mimetype="text/plain")
 
