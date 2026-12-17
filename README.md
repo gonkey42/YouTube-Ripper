@@ -146,7 +146,7 @@ Each run prints one JSON line. Exit code 0 means done, 10 means there was nothin
 
 YouTube sometimes answers "Sign in to confirm you're not a bot" for every video on a connection. It can clear by itself within minutes. The app needs no browser, cookies or Google account. When it meets the check it retries at once with a PO token, then again after 30, 90 and 180 seconds, and shows this in the progress messages.
 
-`./setup_pot_provider.sh` builds the PO token generator, [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider), in `pot-provider/`, which git ignores. It needs git and Node.js. Without it the app still retries, but without a token. Its project says a token does not guarantee passing the check. The script builds the version that fits the installed plugin.
+`./setup_pot_provider.sh` builds the PO token generator, [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider), in `pot-provider/`, which git ignores. It needs git and Node.js. Without it the app still retries, but without a token. Its project says a token does not guarantee passing the check. The script builds the version that fits the installed plugin. It stops if the GitHub code is not the commit PyPI recorded for that release.
 
 If the check never clears, run `./update_ytdlp.sh` first. The last resort is signing in. Use a spare Google account, because yt-dlp warns that YouTube can ban accounts used this way. Sign in with Firefox, then add `export YOUTUBE_RIPPER_COOKIES_FROM_BROWSER=firefox` to `start.sh` and restart the app. `YOUTUBE_RIPPER_COOKIES` takes a Netscape-format cookies file instead.
 

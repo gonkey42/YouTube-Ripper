@@ -9,6 +9,7 @@ changed, 2 wrong arguments.
 """
 
 import argparse
+import base64
 import json
 import os
 import pwd
@@ -17,13 +18,16 @@ import shutil
 import subprocess
 import sys
 import time
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 import ytdlp_sets
 from ytdlp_sets import LOCKED_GENERATOR, PACKAGES, PYTHON, ROOT, SETS_DIR
 
 UPDATED, FAILED, ALREADY_NEWEST = 0, 1, 10
 BUILDING = ".new"
+GENERATOR_REPO = "Brainicism/bgutil-ytdlp-pot-provider"
+# The "source repository digest" field of a Sigstore certificate, with its value.
+_SOURCE_COMMIT = re.compile(rb"\x2b\x06\x01\x04\x01\x83\xbf\x30\x01\x0d\x04\x2a\x0c\x28([0-9a-f]{40})")
 
 
 class UpdateError(Exception):
@@ -51,6 +55,29 @@ def _releases(package: str) -> dict:
             return json.load(response)["releases"]
     except (OSError, ValueError, KeyError) as exc:
         raise UpdateError("check", f"Could not read {package} releases from PyPI: {exc}", "no_network") from exc
+
+
+def release_commit(version: str) -> str:
+    """The GitHub commit PyPI recorded when this plugin version was published."""
+    package = PACKAGES["plugin"]
+    wheel = f"{package.replace('-', '_')}-{version}-py3-none-any.whl"
+    request = Request(
+        f"https://pypi.org/integrity/{package}/{version}/{wheel}/provenance",
+        headers={"Accept": "application/vnd.pypi.integrity.v1+json"},
+    )
+    with urlopen(request, timeout=30) as response:
+        bundles = json.load(response)["attestation_bundles"]
+    commits = set()
+    for bundle in bundles:
+        publisher = bundle["publisher"]
+        if (publisher["kind"], publisher["repository"]) != ("GitHub", GENERATOR_REPO):
+            raise ValueError(f"{package} {version} was published from somewhere else: {publisher}")
+        for item in bundle["attestations"]:
+            certificate = base64.b64decode(item["verification_material"]["certificate"])
+            commits.update(found.decode() for found in _SOURCE_COMMIT.findall(certificate))
+    if len(commits) != 1:
+        raise ValueError(f"PyPI records no single source commit for {package} {version}")
+    return commits.pop()
 
 
 def _run(stage: str, command: list, timeout: int, **env) -> str:
@@ -97,6 +124,12 @@ def _build(folder, yt_dlp: str, plugin: str) -> None:
     (folder / "set.json").write_text(json.dumps({"python": PYTHON}) + "\n")
 
 
+def _fresh_build(folder, target: dict) -> None:
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir()
+    _build(folder, **target)
+
+
 def _test(folder) -> dict:
     env = {ytdlp_sets.OVERRIDE: str(folder)}
     _run("import", [
@@ -141,10 +174,17 @@ def update(force: bool = False, want: str | None = None) -> tuple[int, dict]:
         return ALREADY_NEWEST, {"result": "skipped", "old": old, "new": old, "skipped": target}
 
     building = SETS_DIR / BUILDING
-    shutil.rmtree(building, ignore_errors=True)
+    warnings = []
     try:
-        building.mkdir()
-        _build(building, **target)
+        try:
+            _fresh_build(building, target)
+        except UpdateError as exc:
+            # A bad plugin release must not hold back yt-dlp.
+            if exc.stage != "generator" or target["yt_dlp"] == old["yt_dlp"] or old["generator"] != old["plugin"]:
+                raise
+            warnings.append(f"Kept plugin {old['plugin']}, because {target['plugin']} did not build: {exc}")
+            target["plugin"] = old["plugin"]
+            _fresh_build(building, target)
         lookup = _test(building)
         set_id = f"{target['yt_dlp']}-{target['plugin']}-{int(time.time())}"
         building.rename(SETS_DIR / set_id)
@@ -153,7 +193,7 @@ def update(force: bool = False, want: str | None = None) -> tuple[int, dict]:
     ytdlp_sets.write_state(current=set_id, previous=state["current"], skipped=None)
     return UPDATED, {
         "result": "updated", "old": old, "new": set_versions(set_id),
-        "warnings": lookup["warnings"],
+        "warnings": warnings + lookup["warnings"],
     }
 
 

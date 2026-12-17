@@ -1,5 +1,6 @@
 """Check how a yt-dlp set is chosen, updated and undone, and what /status says."""
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -105,10 +106,12 @@ class UpdateTests(SetsCase):
         for patcher in (
             patch.object(update_ytdlp, "_releases", side_effect=lambda package: self.releases[package]),
             patch.object(update_ytdlp, "set_versions", side_effect=self.versions),
-            patch.object(update_ytdlp, "_build"),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
+        builder = patch.object(update_ytdlp, "_build")
+        self.builder = builder.start()
+        self.addCleanup(builder.stop)
         tester = patch.object(update_ytdlp, "_test", return_value={"warnings": []})
         self.tester = tester.start()
         self.addCleanup(tester.stop)
@@ -157,6 +160,40 @@ class UpdateTests(SetsCase):
             update_ytdlp.update()
         self.assertIsNone(ytdlp_sets.read_state()["current"])
         self.assertEqual(list(self.sets.iterdir()), [])
+
+    def test_bad_plugin_release_does_not_hold_back_yt_dlp(self):
+        self.releases["bgutil-ytdlp-pot-provider"]["2.1.0"] = FILES
+
+        def build(folder, yt_dlp, plugin):
+            if plugin == "2.1.0":
+                raise update_ytdlp.UpdateError("generator", "wrong commit")
+
+        self.builder.side_effect = build
+        code, result = update_ytdlp.update()
+        self.assertEqual((code, result["new"]["yt_dlp"], result["new"]["plugin"]), (0, "2026.2.1", "2.0.0"))
+        self.assertIn("wrong commit", result["warnings"][0])
+        # Nothing but the bad plugin is left to install, so that is a plain failure.
+        with self.assertRaisesRegex(update_ytdlp.UpdateError, "wrong commit"):
+            update_ytdlp.update()
+
+    def test_release_commit_comes_from_the_right_repository(self):
+        commit = "a" * 40
+        field = b"\x2b\x06\x01\x04\x01\x83\xbf\x30\x01\x0d\x04\x2a\x0c\x28" + commit.encode() + b"0"
+        bundle = {
+            "publisher": {"kind": "GitHub", "repository": update_ytdlp.GENERATOR_REPO},
+            "attestations": [{"verification_material": {"certificate": base64.b64encode(field).decode()}}],
+        }
+        with patch.object(update_ytdlp, "urlopen") as web:
+            read = web.return_value.__enter__.return_value.read
+            read.return_value = json.dumps({"attestation_bundles": [bundle]})
+            self.assertEqual(update_ytdlp.release_commit("2.0.2"), commit)
+            read.return_value = json.dumps({"attestation_bundles": []})
+            with self.assertRaisesRegex(ValueError, "no single source commit"):
+                update_ytdlp.release_commit("2.0.2")
+            bundle["publisher"]["repository"] = "someone/else"
+            read.return_value = json.dumps({"attestation_bundles": [bundle]})
+            with self.assertRaisesRegex(ValueError, "somewhere else"):
+                update_ytdlp.release_commit("2.0.2")
 
     def test_cannot_go_back_from_the_locked_versions(self):
         with self.assertRaisesRegex(update_ytdlp.UpdateError, "nothing to go back to"):
