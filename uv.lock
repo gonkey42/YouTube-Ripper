@@ -1361,7 +1361,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "bgutil-ytdlp-pot-provider", specifier = "==2.0.2" },
+    { name = "bgutil-ytdlp-pot-provider", specifier = ">=2.0.2" },
     { name = "faster-whisper", specifier = ">=1.2.1" },
     { name = "flask", specifier = ">=3.1.2" },
     { name = "mlx-whisper", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=0.4.3" },

@@ -3,6 +3,9 @@
 import json
 import os
 import re
+import threading
+import time
+from datetime import datetime, timezone
 from ipaddress import ip_address, ip_network
 from pathlib import Path
 
@@ -11,9 +14,16 @@ from flask import Flask, Response, abort, render_template, request, send_from_di
 from diagnostics import dependency_issues
 from media_types import TranscriptionOptions
 import highlights
+import jobs
 import ripper
+import ytdlp_sets
 
 app = Flask(__name__)
+STARTED_AT = datetime.now(timezone.utc).isoformat(timespec="seconds")
+RESTART_CHECK_SECONDS = 10
+SELFTEST_SECONDS = 10 * 60
+_selftest_lock = threading.Lock()
+_selftest = {"answer": None, "asked": 0.0}
 DEFAULT_ALLOWED_CLIENTS = "127.0.0.0/8,::1/128,100.64.0.0/10,fd7a:115c:a1e0::/48"
 LANGUAGES = {
     "auto": "Auto-detect",
@@ -79,9 +89,45 @@ def files(filename):
         abort(404)
 
     # Highlights reports open in the browser. Everything else downloads.
-    return send_from_directory(
+    resp = send_from_directory(
         ripper.OUTPUT_DIR, filename, as_attachment=file_path.suffix != ".html"
     )
+    # A large file can take a while to send, so a restart must wait for it too.
+    if jobs.start():
+        resp.call_on_close(jobs.finish)
+    return resp
+
+
+@app.route("/status")
+def status():
+    """Versions in use, and whether a job is running."""
+    return {**ytdlp_sets.status(), "job_running": jobs.any_running(), "started_at": STARTED_AT}
+
+
+@app.route("/selftest")
+def selftest():
+    """Try one real YouTube lookup. "ok" is the answer. The HTTP status is always 200.
+
+    Within 10 minutes of the last try, this returns that answer again.
+    """
+    with _selftest_lock:
+        cached = _selftest["answer"] is not None and time.monotonic() - _selftest["asked"] < SELFTEST_SECONDS
+        if not cached:
+            _selftest["asked"] = time.monotonic()
+            _selftest["answer"] = {
+                **ripper.check_lookup(),
+                "versions": ytdlp_sets.ACTIVE.versions,
+                "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+        return {**_selftest["answer"], "cached": cached}
+
+
+def restart_for_new_set() -> None:
+    """Exit once a new yt-dlp set is chosen and no job is running. launchd starts the app again."""
+    while not (ytdlp_sets.restart_needed() and jobs.close_if_idle()):
+        time.sleep(RESTART_CHECK_SECONDS)
+    app.logger.warning("Restarting to load the chosen yt-dlp set")
+    os._exit(0)
 
 
 @app.route("/rip", methods=["POST"])
@@ -139,16 +185,26 @@ def rip():
             payload = json.dumps({"type": msg_type, "data": msg_data})
             yield f"data: {payload}\n\n"
 
+    if not jobs.start():
+        return Response(
+            "The app is restarting with a different yt-dlp. Try again in a few seconds.",
+            status=503, mimetype="text/plain",
+        )
     resp = Response(generate(), mimetype="text/event-stream")
+    resp.call_on_close(jobs.finish)
     resp.headers["Cache-Control"] = "no-cache"
     resp.headers["X-Accel-Buffering"] = "no"
     return resp
 
 
 if __name__ == "__main__":
+    ytdlp_sets.remove_old_sets()
     for issue in dependency_issues():
         app.logger.warning(issue)
     debug = os.environ.get("FLASK_DEBUG", "0") == "1"
     host = os.environ.get("YOUTUBE_RIPPER_HOST", "0.0.0.0")
     port = int(os.environ.get("YOUTUBE_RIPPER_PORT", "4039"))
+    # Only start.sh sets this. Elsewhere nothing would start the app again.
+    if os.environ.get("YOUTUBE_RIPPER_SELF_RESTART") == "1":
+        threading.Thread(target=restart_for_new_set, daemon=True).start()
     app.run(host=host, port=port, debug=debug)

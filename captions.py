@@ -5,6 +5,7 @@ import math
 from collections.abc import Callable
 from urllib.parse import parse_qs, urlparse
 
+import ytdlp_sets  # noqa: F401  Must come before yt_dlp. It picks the version.
 from yt_dlp.networking import Request
 
 from media_types import Transcript, TranscriptSegment
