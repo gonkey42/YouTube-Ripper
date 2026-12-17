@@ -22,6 +22,9 @@ _model_lock = threading.Lock()
 
 MODEL_NAME = "turbo"
 MLX_MODEL_REPO = "mlx-community/whisper-large-v3-turbo"
+# MLX keeps freed GPU buffers in a cache with no size limit. On a 2.5 hour
+# file that cache took the process to an 11 GB footprint on a 16 GB Mac.
+MLX_CACHE_LIMIT_BYTES = 1024 * 1024 * 1024
 
 
 def resolve_backend() -> str:
@@ -54,6 +57,11 @@ def _transcribe_mlx(filepath: Path, options: TranscriptionOptions) -> Transcript
 
     failure = None
     segments = language = None
+    previous_cache_limit = None
+    try:
+        previous_cache_limit = mx.set_cache_limit(MLX_CACHE_LIMIT_BYTES)
+    except Exception:
+        logger.exception("Could not set the MLX cache limit")
     try:
         result = mlx_whisper.transcribe(
             str(filepath),
@@ -87,6 +95,11 @@ def _transcribe_mlx(filepath: Path, options: TranscriptionOptions) -> Transcript
         mx.clear_cache()
     except Exception:
         logger.exception("Could not release MLX model memory after transcription")
+    if previous_cache_limit is not None:
+        try:
+            mx.set_cache_limit(previous_cache_limit)
+        except Exception:
+            logger.exception("Could not restore the MLX cache limit")
 
     if failure is not None:
         raise failure
