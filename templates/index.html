@@ -30,6 +30,7 @@
                     <label><input type="radio" name="mode" value="both" checked> Audio + Text</label>
                     <label><input type="radio" name="mode" value="video"> Video</label>
                     <label><input type="radio" name="mode" value="video_text"> Video + Text</label>
+                    <label><input type="radio" name="mode" value="highlights"> HTML Highlights</label>
                 </div>
             </div>
 
@@ -50,7 +51,7 @@
                     <option value="captions">Use YouTube captions when available</option>
                     <option value="local">Transcribe locally</option>
                 </select>
-                <p class="field-help" id="source-help">If English captions are unavailable, the audio is transcribed locally with Whisper Turbo. Text Only skips the media download when captions are found.</p>
+                <p class="field-help" id="source-help">If English captions are unavailable, the audio is transcribed locally with Whisper Turbo. Text Only and HTML Highlights skip the media download when captions are found.</p>
             </fieldset>
 
             <button type="submit" class="btn-rip" id="btn-rip">Rip It</button>
@@ -78,7 +79,7 @@
             radio.addEventListener('change', (e) => {
                 const isVideo = e.target.value === 'video' || e.target.value === 'video_text';
                 qualityGroup.style.display = isVideo ? '' : 'none';
-                const hasText = ['text', 'both', 'video_text'].includes(e.target.value);
+                const hasText = ['text', 'both', 'video_text', 'highlights'].includes(e.target.value);
                 transcriptionOptions.hidden = !hasText;
                 transcriptionOptions.disabled = !hasText;
             });
@@ -173,7 +174,7 @@
         function isProgressStatus(text) {
             return text.startsWith('Downloading video...')
                 || text.startsWith('Downloading audio...')
-                || text.startsWith('Still transcribing...');
+                || text.startsWith('Still ');
         }
 
         function addStatus(text, isError = false) {
@@ -189,6 +190,7 @@
             if (result.video) files.push(result.video);
             if (result.audio) files.push(result.audio);
             if (result.text) files.push(result.text);
+            if (result.html) files.push(result.html);
             if (result.srt) files.push(result.srt);
             if (result.vtt) files.push(result.vtt);
 
@@ -199,7 +201,11 @@
                 const link = document.createElement('a');
                 link.href = '/files/' + encodeURIComponent(filename);
                 link.textContent = filename;
-                link.download = filename;
+                if (filename.endsWith('.html')) {
+                    link.target = '_blank';
+                } else {
+                    link.download = filename;
+                }
 
                 div.appendChild(link);
                 downloadLinks.appendChild(div);

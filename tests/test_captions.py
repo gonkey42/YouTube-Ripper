@@ -168,6 +168,13 @@ class CaptionFetchTests(unittest.TestCase):
 
         self.assertIsNone(captions.fetch_captions(VIDEO_URL, "en", failed))
 
+    def test_bot_check_is_not_mistaken_for_missing_captions(self):
+        def blocked(options, action):
+            raise captions.BotCheckError("blocked")
+
+        with self.assertRaises(captions.BotCheckError):
+            captions.fetch_captions(VIDEO_URL, "en", blocked)
+
 
 class Json3Tests(unittest.TestCase):
     def test_timestamps_and_multiple_text_parts(self):

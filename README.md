@@ -4,7 +4,7 @@ Local web utility that extracts audio and video from YouTube, transcribes with W
 
 ## Features
 
-- **Five output modes:** Audio Only, Text Only, Audio + Text, Video, Video + Text
+- **Six output modes:** Audio Only, Text Only, Audio + Text, Video, Video + Text, HTML Highlights
 - **Video quality selection:** 480p, 720p, 1080p, or Best Available
 - **Audio format:** M4A (AAC) — plays on Mac, Android, iOS
 - **Video format:** MP4 with merged audio
@@ -25,8 +25,27 @@ Local web utility that extracts audio and video from YouTube, transcribes with W
 | Audio + Text | M4A + TXT | No |
 | Video | MP4 | Yes |
 | Video + Text | MP4 + TXT | Yes |
+| HTML Highlights | HTML report | No |
 
 **Video + Text** downloads the video once. If captions are unavailable or Transcribe locally is selected, the transcription engine reads the video's audio stream directly, without an intermediate AAC conversion.
+
+## HTML Highlights
+
+This mode writes one self-contained HTML page with a summary, highlights by topic, practical takeaways and limitations. Each point links to its moment in the video. The page has no scripts or external files.
+
+The transcript comes from captions or local Whisper, as in the text modes. The app then runs the Claude Code CLI on this machine, with its tools turned off, so the transcript text goes to Anthropic and the run counts against the signed-in Claude account. Claude returns the content as JSON. The app builds the page itself and drops any timestamp that is not in the transcript. Transcripts over 60,000 characters, about an hour of speech, are read in parts before the report is written.
+
+Live and upcoming videos return an error. Running the same video again replaces its report.
+
+To start it from a script or another Tailscale machine:
+
+```bash
+curl -sN http://localhost:4039/rip \
+  -H 'Content-Type: application/json' \
+  -d '{"url": "https://www.youtube.com/watch?v=VIDEO_ID", "mode": "highlights", "transcription": {"source": "captions"}}'
+```
+
+The response streams `data:` lines until the job ends. Success ends with `{"type": "result", "data": {"html": "Title [VIDEO_ID].html"}}`, and the report is then at `/files/<that name, URL-encoded>`. Failure ends with `"type": "error"`. Setup problems return HTTP 503 and a bad request returns 400. Keep the connection open until the last line.
 
 ## Requirements
 
@@ -34,12 +53,14 @@ Local web utility that extracts audio and video from YouTube, transcribes with W
 - [uv](https://docs.astral.sh/uv/) package manager
 - ffmpeg (`brew install ffmpeg`)
 - Node.js 22+ for YouTube JavaScript challenges. On Homebrew systems, this app prefers `/opt/homebrew/opt/node/bin/node` without changing the system `node` link.
+- For HTML Highlights only, the [Claude Code CLI](https://claude.com/claude-code), signed in. The app looks on `PATH`, then in `~/.local/bin`.
 
 ## Quick Start
 
 ```bash
 cd tools/youtube-ripper
 uv sync --locked
+./setup_pot_provider.sh
 uv run python app.py
 ```
 
@@ -57,6 +78,7 @@ FLASK_DEBUG=1 uv run python app.py
 | YouTube download | yt-dlp |
 | Transcription | Whisper Turbo, with MLX Whisper on Apple Silicon and faster-whisper elsewhere |
 | Text generation | Python pathlib |
+| Highlights | Claude Code CLI, rendered with Jinja |
 | Web server | Flask |
 | Frontend | Vanilla HTML/CSS/JS |
 
@@ -69,6 +91,7 @@ Generated filenames include the YouTube id to avoid collisions between same-titl
 - `Title [video_id].m4a`
 - `Title [video_id].mp4`
 - `Title [video_id].txt`
+- `Title [video_id].html`
 
 In "Text Only" mode, available captions produce the transcript without downloading media or loading Whisper. When local transcription is needed, the downloaded audio file is automatically deleted afterward. Video + Text transcribes the video directly when captions are unavailable.
 
@@ -88,7 +111,7 @@ Choose captions when speed matters most. Choose Transcribe locally when you want
 uv run python -m unittest discover -q
 ```
 
-Startup and the web page check ffmpeg and Node.js and show actionable setup errors. Captions-only requests can work without ffmpeg; fallback to media download checks it before proceeding. The lockfile includes yt-dlp 2026.10.26 and MLX Whisper 0.4.3. To update yt-dlp later:
+Startup and the web page check ffmpeg and Node.js and show actionable setup errors. Captions-only requests can work without ffmpeg; fallback to media download checks it before proceeding. The lockfile includes yt-dlp 2026.12.12 and MLX Whisper 0.4.3. YouTube changes often break older yt-dlp releases, so update it first when downloads start failing:
 
 ```bash
 uv lock --upgrade-package yt-dlp
@@ -98,11 +121,17 @@ uv sync --locked
 ## Notes
 
 - The first local transcription downloads the Whisper Turbo model from Hugging Face. The download is about 1.5 GB for MLX.
-- No database, application accounts, or cloud transcription service.
+- No database, application accounts, or cloud transcription service. HTML Highlights is the only mode that sends a transcript to a cloud service.
 - Port: 4039
 - The server binds to `0.0.0.0` for Tailscale reachability, but requests are accepted only from loopback and Tailscale client ranges by default.
-- YouTube downloads use your local Chrome `Profile 1` cookies by default to avoid bot/sign-in checkpoints.
-- To override auth, set `YOUTUBE_RIPPER_COOKIES_FROM_BROWSER`, for example `firefox:default`, or set `YOUTUBE_RIPPER_COOKIES` to a Netscape-format cookies file.
+
+## YouTube bot checks
+
+YouTube sometimes answers "Sign in to confirm you're not a bot" for every video on a connection. It can clear by itself within minutes. The app needs no browser, cookies or Google account. When it meets the check it retries at once with a PO token, then again after 30, 90 and 180 seconds, and shows this in the progress messages.
+
+`./setup_pot_provider.sh` builds the PO token generator, [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider), in `pot-provider/`, which git ignores. It needs git and Node.js. Without it the app still retries, but without a token. Its project says a token does not guarantee passing the check. Keep the version in the script and in `pyproject.toml` the same.
+
+If the check never clears, update yt-dlp first. The last resort is signing in. Use a spare Google account, because yt-dlp warns that YouTube can ban accounts used this way. Sign in with Firefox, then add `export YOUTUBE_RIPPER_COOKIES_FROM_BROWSER=firefox` to `start.sh` and restart the app. `YOUTUBE_RIPPER_COOKIES` takes a Netscape-format cookies file instead.
 
 ## Configuration
 
@@ -117,7 +146,8 @@ Optional environment variables:
 | `YOUTUBE_RIPPER_TRANSCRIPTION_BACKEND` | `auto` | Transcription engine for every request, including the web interface. One of `auto`, `mlx`, or `faster-whisper` |
 | `YOUTUBE_RIPPER_WHISPER_DEVICE` | `cpu` | Device for the faster-whisper backend only |
 | `YOUTUBE_RIPPER_WHISPER_COMPUTE_TYPE` | `int8` | Compute type for the faster-whisper backend only |
-| `YOUTUBE_RIPPER_COOKIES_FROM_BROWSER` | `chrome:Profile 1` | Browser cookies source for yt-dlp |
+| `YOUTUBE_RIPPER_HIGHLIGHTS_MODEL` | `sonnet` | Claude model for HTML Highlights |
+| `YOUTUBE_RIPPER_COOKIES_FROM_BROWSER` | unset | Browser cookies source for yt-dlp, such as `firefox` |
 | `YOUTUBE_RIPPER_COOKIES` | unset | Netscape-format cookies file path |
 
 `auto` selects MLX on Apple Silicon and faster-whisper elsewhere. Setting `mlx` on any other machine is an error.

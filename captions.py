@@ -9,6 +9,11 @@ from yt_dlp.networking import Request
 
 from media_types import Transcript, TranscriptSegment
 
+
+class BotCheckError(RuntimeError):
+    """YouTube kept refusing this connection after every retry."""
+
+
 MAX_CAPTION_BYTES = 5 * 1024 * 1024
 CAPTION_TIMEOUT = 15
 MAX_TRACK_ATTEMPTS = 4
@@ -125,7 +130,8 @@ def fetch_captions(url: str, language: str | None, run_ytdlp: Callable) -> tuple
     """Return captions and metadata, or None so the caller can use Whisper.
 
     ``language=None`` selects source captions. Explicit language requests select
-    native captions in that language. The supplied runner owns cookie fallback.
+    native captions in that language. The supplied runner owns cookies and
+    retries. BotCheckError is raised, because Whisper's download would fail too.
     """
     options = {
         "quiet": True,
@@ -165,5 +171,7 @@ def fetch_captions(url: str, language: str | None, run_ytdlp: Callable) -> tuple
 
     try:
         return run_ytdlp(options, retrieve)
+    except BotCheckError:
+        raise
     except Exception:
         return None
