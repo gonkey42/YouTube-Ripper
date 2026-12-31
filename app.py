@@ -94,7 +94,7 @@ def files(filename):
     )
     # A large file can take a while to send, so a restart must wait for it too.
     if jobs.start():
-        resp.call_on_close(jobs.finish)
+        resp.response = jobs.Counted(resp.response)
     return resp
 
 
@@ -190,8 +190,7 @@ def rip():
             "The app is restarting with a different yt-dlp. Try again in a few seconds.",
             status=503, mimetype="text/plain",
         )
-    resp = Response(generate(), mimetype="text/event-stream")
-    resp.call_on_close(jobs.finish)
+    resp = Response(jobs.Counted(generate()), mimetype="text/event-stream")
     resp.headers["Cache-Control"] = "no-cache"
     resp.headers["X-Accel-Buffering"] = "no"
     return resp

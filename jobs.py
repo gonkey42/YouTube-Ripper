@@ -3,7 +3,8 @@
 from contextlib import contextmanager
 import threading
 
-_lock = threading.Lock()
+# Reentrant, because garbage collection can call finish() while this thread holds it.
+_lock = threading.RLock()
 _count = 0
 _closed = False
 
@@ -33,6 +34,39 @@ def running():
     finally:
         if counted:
             finish()
+
+
+class Counted:
+    """Response chunks that count as a job until they are closed or dropped.
+
+    Do not use Response.call_on_close for this. Werkzeug skips it when the
+    client resets the connection, and always skips it for files it sends. The
+    server lets go of these chunks in every case, so __del__ covers those.
+    Call start() before making one.
+    """
+
+    def __init__(self, chunks):
+        self._open = True
+        self._chunks = chunks
+        self._iterator = iter(chunks)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._iterator)
+
+    def close(self) -> None:
+        if not self._open:
+            return
+        self._open = False
+        try:
+            if hasattr(self._chunks, "close"):
+                self._chunks.close()
+        finally:
+            finish()
+
+    __del__ = close
 
 
 def any_running() -> bool:
